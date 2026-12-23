@@ -50,7 +50,7 @@ jobs:
 
       - name: Instalar eccodes
         if: steps.gate.outputs.run == 'yes'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libeccodes-tools bzip2
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libeccodes-tools
 
       - name: Procesar ICON-EU
         if: steps.gate.outputs.run == 'yes'

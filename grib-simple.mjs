@@ -1,6 +1,7 @@
 // Lector mínimo de GRIB2 con empaquetado simple (plantilla 5.0), para ficheros
 // ya transcodificados con `grib_set -r -s packingType=grid_simple`.
-// Devuelve geometría (plantilla 3.0 lat/lon regular), metadatos del intervalo
+// Devuelve geometría (plantilla 3.0 lat/lon regular o 3.101 malla triangular
+// de ICON, que solo trae el número de puntos), metadatos del intervalo
 // estadístico (plantilla 4.8) y el array de valores Float32.
 
 function readSM16(buf, off) {
@@ -22,8 +23,9 @@ export function decodeGrib2Simple(buf) {
 
     if (sec === 3) {
       const tmpl = buf.readUInt16BE(off + 12);
-      if (tmpl !== 0) throw new Error('plantilla de grid no soportada: ' + tmpl);
-      out.grid = {
+      if (tmpl === 101) out.grid = { npts: buf.readUInt32BE(off + 6) };
+      else if (tmpl !== 0) throw new Error('plantilla de grid no soportada: ' + tmpl);
+      else out.grid = {
         ni: buf.readUInt32BE(off + 30),
         nj: buf.readUInt32BE(off + 34),
         la1: buf.readInt32BE(off + 46) / 1e6,
@@ -61,7 +63,7 @@ export function decodeGrib2Simple(buf) {
     } else if (sec === 7) {
       const data = buf.slice(off + 5, off + len);
       const scale = Math.pow(2, E), dscale = Math.pow(10, -D);
-      const vals = new Float32Array(out.grid ? out.grid.ni * out.grid.nj : npts).fill(NaN);
+      const vals = new Float32Array(!out.grid ? npts : out.grid.npts ?? out.grid.ni * out.grid.nj).fill(NaN);
       let vi = 0;
       const put = (x) => { vals[vi++] = (R + x * scale) * dscale; };
       if (nbits === 0) {

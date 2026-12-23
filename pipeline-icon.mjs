@@ -1,16 +1,17 @@
 // Pipeline ICON-EU → campo diario mín/máx cuantizado para el mapa de temperaturas.
 //
 // Descarga TMIN_2M/TMAX_2M del último run completo de ICON-EU (DWD open data),
-// transcodifica CCSDS→simple con eccodes (grib_set), decodifica en Node,
+// transcodifica CCSDS→simple con eccodes (grib_set), decodifica en Node, pasa
+// de la malla triangular de ICON a una rejilla regular (celda más cercana) y
 // agrega por día local (Europe/Berlin, ventana móvil de 6 h → día del punto
 // medio) y emite un raster Uint8 cuantizado a 0,5 °C.
 //
 // Uso: node pipeline-icon.mjs [dirSalida]
-// Requiere: curl, bunzip2, grib_set (eccodes) en el PATH.
+// Requiere: curl, grib_set (eccodes) en el PATH.
 
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,10 +23,10 @@ const TMP = join(tmpdir(), 'icon-eu-' + process.pid);
 mkdirSync(TMP, { recursive: true });
 mkdirSync(OUT_DIR, { recursive: true });
 
-const BASE = 'https://opendata.dwd.de/weather/nwp/icon-eu/grib';
+const BASE = 'https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p';
 const VARS = [
-  { dir: 'tmin_2m', name: 'TMIN_2M', kind: 'min' },
-  { dir: 'tmax_2m', name: 'TMAX_2M', kind: 'max' },
+  { name: 'TMIN_2M', kind: 'min' },
+  { name: 'TMAX_2M', kind: 'max' },
 ];
 // Pasos de ICON-EU: horario hasta +78, cada 3 h hasta +120 (el run acaba ahí)
 const STEPS = [];
@@ -35,14 +36,71 @@ const NDAYS = 5; // +120 h desde el run 00z cubren 5 días locales completos
 
 // Recorte de salida: fila 0 = lat 70,5 (norte) … lat 34; col 0 = lon -23,5 … 38,5
 const NY = 585, NX = 993, LAT0 = 70.5, LON0 = -23.5, D = 0.0625;
-const FULL_NI = 1377, FULL_NJ = 657, FULL_LA1 = 29.5;
 const Q = v => {
   const q = Math.round((v - 273.15 + 30) * 2);
   return q < 0 ? 0 : q > 250 ? 250 : q;
 };
 
-const fileUrl = (runId, v, step) =>
-  `${BASE}/${runId.slice(8)}/${v.dir}/icon-eu_europe_regular-lat-lon_single-level_${runId}_${String(step).padStart(3, '0')}_${v.name}.grib2.bz2`;
+// runId = YYYYMMDDHH; el DWD nombra runs y pasos en ISO 8601
+const fileUrl = (runId, name, step) =>
+  `${BASE}/${name}/r/${runId.slice(0, 4)}-${runId.slice(4, 6)}-${runId.slice(6, 8)}T${runId.slice(8)}%3A00/s/PT${String(step).padStart(3, '0')}H00M.grib2`;
+
+async function fetchGrib(runId, name, step) {
+  const raw = join(TMP, `${name}_${step}.grib2`);
+  const simple = join(TMP, `${name}_${step}.simple.grib2`);
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await run('curl', ['-sf', '--max-time', '120', '-o', raw, fileUrl(runId, name, step)]);
+        break;
+      } catch (e) {
+        if (attempt >= 2) throw e;
+        await new Promise(r => setTimeout(r, 3000));
+      }
+    }
+    await run('grib_set', ['-r', '-s', 'packingType=grid_simple', raw, simple]);
+    return decodeGrib2Simple(readFileSync(simple));
+  } finally {
+    for (const f of [raw, simple]) rmSync(f, { force: true });
+  }
+}
+
+// Para cada celda de la rejilla de salida, índice del triángulo de ICON cuyo
+// centro queda más cerca (-1 si no hay ninguno a menos de MAX_DEG). Se calcula
+// en cada ejecución con las coordenadas que publica el propio run (CLAT/CLON):
+// así un cambio de malla del DWD no deja una tabla obsoleta.
+const MAX_DEG = 0.15;
+function nearestIndex(lat, lon) {
+  const B = 0.1, W = Math.ceil((NX * D + 2) / B), H = Math.ceil((NY * D + 2) / B);
+  const latMin = LAT0 - (NY - 1) * D - 1, lonMin = LON0 - 1;
+  const first = new Int32Array(W * H).fill(-1), next = new Int32Array(lat.length).fill(-1);
+  for (let i = 0; i < lat.length; i++) {
+    const bx = Math.floor((lon[i] - lonMin) / B), by = Math.floor((lat[i] - latMin) / B);
+    if (bx < 0 || by < 0 || bx >= W || by >= H) continue;
+    next[i] = first[by * W + bx];
+    first[by * W + bx] = i;
+  }
+  const idx = new Int32Array(NY * NX).fill(-1);
+  for (let r = 0; r < NY; r++) {
+    const la = LAT0 - r * D, k = Math.cos(la * Math.PI / 180); // fila 0 = norte
+    const by = Math.floor((la - latMin) / B);
+    const ry = Math.ceil(MAX_DEG / B), rx = Math.ceil(MAX_DEG / k / B);
+    for (let c = 0; c < NX; c++) {
+      const lo = LON0 + c * D, bx = Math.floor((lo - lonMin) / B);
+      let best = MAX_DEG * MAX_DEG, bi = -1;
+      for (let y = Math.max(0, by - ry); y <= Math.min(H - 1, by + ry); y++) {
+        for (let x = Math.max(0, bx - rx); x <= Math.min(W - 1, bx + rx); x++) {
+          for (let i = first[y * W + x]; i !== -1; i = next[i]) {
+            const dy = lat[i] - la, dx = (lon[i] - lo) * k, d2 = dx * dx + dy * dy;
+            if (d2 < best) { best = d2; bi = i; }
+          }
+        }
+      }
+      idx[r * NX + c] = bi;
+    }
+  }
+  return idx;
+}
 
 async function head(url) {
   try {
@@ -61,7 +119,8 @@ async function discoverRun() {
     cands.push(d.toISOString().slice(0, 10).replace(/-/g, '') + '00');
   }
   for (const c of cands) {
-    if (await head(fileUrl(c, VARS[1], 120))) return c;
+    const ok = await Promise.all(VARS.map(v => head(fileUrl(c, v.name, 120))));
+    if (ok.every(Boolean)) return c;
   }
   throw new Error('ningún run completo disponible');
 }
@@ -77,26 +136,20 @@ async function main() {
   const dayIdx = new Map(dates.map((d, i) => [d, i]));
   console.error(`run ${runId} · días ${dates[0]} … ${dates[dates.length - 1]} · ${STEPS.length * VARS.length} ficheros`);
 
+  const [clat, clon] = await Promise.all(['CLAT', 'CLON'].map(n => fetchGrib(runId, n, 0)));
+  if (clat.values.length !== clon.values.length) throw new Error('CLAT y CLON no cuadran');
+  const idx = nearestIndex(clat.values, clon.values);
+  const empty = idx.reduce((n, i) => n + (i < 0 ? 1 : 0), 0);
+  console.error(`malla ICON de ${clat.values.length} celdas · ${empty} celdas de salida sin dato`);
+  if (empty > idx.length * 0.01) throw new Error('la malla no cubre el recorte de salida');
+
   const planes = { min: new Uint8Array(NDAYS * NY * NX).fill(255), max: new Uint8Array(NDAYS * NY * NX).fill(255) };
   let done = 0, failed = 0;
 
   async function processOne(v, step) {
-    const bz = join(TMP, `${v.name}_${step}.grib2.bz2`);
-    const raw = bz.slice(0, -4);
-    const simple = raw.replace('.grib2', '.simple.grib2');
     try {
-      for (let attempt = 0; ; attempt++) {
-        try {
-          await run('curl', ['-sf', '--max-time', '120', '-o', bz, fileUrl(runId, v, step)]);
-          break;
-        } catch (e) {
-          if (attempt >= 2) throw e;
-          await new Promise(r => setTimeout(r, 3000));
-        }
-      }
-      await run('bunzip2', ['-f', bz]);
-      await run('grib_set', ['-r', '-s', 'packingType=grid_simple', raw, simple]);
-      const g = decodeGrib2Simple(readFileSync(simple));
+      const g = await fetchGrib(runId, v.name, step);
+      if (g.values.length !== clat.values.length) throw new Error('malla distinta de CLAT/CLON');
       const rangeMin = g.stat && g.stat.rangeUnit === 0 ? g.stat.rangeLen : (g.stat ? g.stat.rangeLen * 60 : 360);
       const midMs = runStartMs + step * 3600e3 - (rangeMin * 60e3) / 2;
       const di = dayIdx.get(berlinDate(midMs));
@@ -104,19 +157,14 @@ async function main() {
       const plane = planes[v.kind];
       const base = di * NY * NX;
       const vals = g.values;
-      for (let r = 0; r < NY; r++) {
-        const fullRow = (FULL_NJ - 1 - r) * FULL_NI; // fila 0 de salida = norte; grid escanea de sur a norte
-        const outRow = base + r * NX;
-        for (let c = 0; c < NX; c++) {
-          const x = vals[fullRow + c];
-          if (x !== x) continue;
-          const q = Q(x);
-          const cur = plane[outRow + c];
-          if (cur === 255 || (v.kind === 'min' ? q < cur : q > cur)) plane[outRow + c] = q;
-        }
+      for (let i = 0; i < idx.length; i++) {
+        const x = idx[i] < 0 ? NaN : vals[idx[i]];
+        if (x !== x) continue;
+        const q = Q(x);
+        const cur = plane[base + i];
+        if (cur === 255 || (v.kind === 'min' ? q < cur : q > cur)) plane[base + i] = q;
       }
     } finally {
-      for (const f of [bz, raw, simple]) { try { rmSync(f, { force: true }); } catch {} }
       done++;
       if (done % 25 === 0) console.error(`  ${done}/${STEPS.length * VARS.length}`);
     }
